@@ -1026,6 +1026,11 @@ bool Settings::GetMouseLookInvertY() const
 	return settings.value("settings/mouse_look_invert_y", false).toBool();
 }
 
+QString Settings::GetPcProfile() const
+{
+	return settings.value("settings/pc_profile", "gta5").toString();
+}
+
 
 bool Settings::GetDpadTouchEnabled() const
 {

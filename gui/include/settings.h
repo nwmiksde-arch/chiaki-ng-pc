@@ -450,6 +450,8 @@ class Settings : public QObject
 		void SetMouseLookSensitivity(double sensitivity);
 		double GetMouseLookDeadzone() const;
 		bool GetMouseLookInvertY() const;
+		// PC control profile: "gta5" (default) or "none" (use the plain key map)
+		QString GetPcProfile() const;
 
 		bool GetDpadTouchEnabled() const;
 		void SetDpadTouchEnabled(bool enabled);

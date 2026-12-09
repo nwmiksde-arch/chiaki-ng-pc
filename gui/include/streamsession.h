@@ -44,6 +44,8 @@
 #include <QAtomicInteger>
 #if CHIAKI_GUI_ENABLE_SPEEX
 #include <QQueue>
+#include <QHash>
+#include <QSet>
 #include <speex/speex_echo.h>
 #include <speex/speex_preprocess.h>
 #endif
@@ -147,6 +149,18 @@ struct MicBuf
 	uint32_t current_byte;
 };
 
+// One keyboard key / mouse button of a PC control profile and what it presses on the pad
+struct PcBinding
+{
+	uint32_t buttons = 0;   // ChiakiControllerButton mask (several = chord)
+	bool l2 = false;
+	bool r2 = false;
+	int8_t lx = 0;          // left stick: -1 left, +1 right
+	int8_t ly = 0;          // left stick: -1 up, +1 down
+	bool turbo = false;     // tap the buttons repeatedly while held (GTA sprint)
+	bool toggle_mode = false; // switch on-foot <-> vehicle when pressed
+};
+
 class StreamSession : public QObject
 {
 	friend class StreamSessionPrivate;
@@ -231,6 +245,19 @@ class StreamSession : public QObject
 		double mouse_look_sensitivity;
 		double mouse_look_deadzone;
 		bool mouse_look_invert_y;
+		// PC control profile (GTA 5 style keyboard + mouse -> pad)
+		bool pc_profile_enabled;
+		bool pc_vehicle_mode;
+		QSet<int> pc_keys_down;
+		Qt::MouseButtons pc_mouse_down;
+		QHash<int, PcBinding> pc_foot_keys, pc_vehicle_keys;
+		QHash<int, PcBinding> pc_foot_mouse, pc_vehicle_mouse;
+		QTimer *pc_turbo_timer;
+		bool pc_turbo_phase;
+		void PcProfileSetupGta5();
+		void PcRecompute();
+		void PcSetVehicleMode(bool vehicle);
+		void PulseMouseButtons(uint32_t buttons);
 		QMap<int, uint8_t> touch_tracker;
 		int8_t mouse_touch_id;
 		ChiakiControllerState dpad_touch_state;
@@ -389,6 +416,9 @@ class StreamSession : public QObject
 		void HandleMouseLookWheel(int angle_delta_y);
 		double AdjustMouseLookSensitivity(double factor);
 		double GetMouseLookSensitivity() const { return mouse_look_sensitivity; }
+		bool PcProfileEnabled() const { return pc_profile_enabled; }
+		bool PcVehicleMode() const { return pc_vehicle_mode; }
+		void PcReleaseAll();
 #if CHIAKI_GUI_ENABLE_SPEEX
 		bool ProcessMicFrame(int16_t *echo_buf);
 #endif
@@ -417,6 +447,7 @@ class StreamSession : public QObject
 		void MutedChanged();
 		void CantDisplayChanged(bool cant_display);
 		void FecFailure();
+		void PcProfileModeChanged(bool vehicle);
 
 	private slots:
 		void UpdateGamepads();

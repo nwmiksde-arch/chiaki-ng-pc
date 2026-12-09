@@ -5162,7 +5162,12 @@ renderer_backend_ready:
 
     backend = new QmlBackend(settings, this);
     // Mouse-look follows window focus and video visibility
-    connect(this, &QWindow::activeChanged, this, [this]() { updateMouseLook(); });
+    connect(this, &QWindow::activeChanged, this, [this]() {
+        // keys released while another window had focus never reach us: let go of everything
+        if (!isActive() && session)
+            session->PcReleaseAll();
+        updateMouseLook();
+    });
     connect(this, &QmlMainWindow::hasVideoChanged, this, [this]() { updateMouseLook(); });
     stats_overlay_widget = new StatsOverlayWidget(this, backend);
     connect(backend, &QmlBackend::sessionChanged, this, [this, exit_app_on_stream_exit](StreamSession *s) {
@@ -5179,6 +5184,14 @@ renderer_backend_ready:
             setCursor(Qt::ArrowCursor);
         }
         mouse_look_enabled = this->settings->GetMouseLookEnabled();
+        if (session && session->PcProfileEnabled()) {
+            connect(session, &StreamSession::PcProfileModeChanged, this, [this](bool vehicle) {
+                setTitle(vehicle ? QStringLiteral("chiaki-ng - GTA: pojazd") : QStringLiteral("chiaki-ng - GTA: pieszo"));
+            });
+            setTitle(QStringLiteral("chiaki-ng - GTA: pieszo"));
+        } else if (!session) {
+            setTitle(QGuiApplication::applicationDisplayName());
+        }
         if (session)
             session->BlockInput(0);
         // Only drain at session end (teardown): prevents frame_mix use-after-free.
@@ -7697,6 +7710,11 @@ bool QmlMainWindow::handleShortcut(QKeyEvent *event)
     }
 
     if (!event->modifiers().testFlag(Qt::ControlModifier))
+        return false;
+
+    // With the PC (GTA) profile Ctrl is a game key (stealth / lean back), so Ctrl+S, Ctrl+Q etc.
+    // must reach the game instead of stretching the video or quitting. Only Ctrl+O (stream menu) stays.
+    if (session && session->PcProfileEnabled() && event->key() != Qt::Key_O)
         return false;
 
     switch (event->key()) {

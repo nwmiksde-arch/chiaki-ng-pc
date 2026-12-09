@@ -32,6 +32,8 @@
 #define MOUSE_LOOK_FULL_SPEED_PX_S 2000.0
 // How long a mouse wheel step holds its button down
 #define MOUSE_LOOK_WHEEL_PULSE_MS 80
+// GTA-style sprint: how fast the sprint button is tapped while Shift is held
+#define PC_TURBO_HALF_PERIOD_MS 60
 #define STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS 4 // send packets every interval * packets per analysis
 #define RUMBLE_HAPTICS_PACKETS_PER_RUMBLE 3
 #define STEAMDECK_HAPTIC_SAMPLING_RATE 3000
@@ -531,6 +533,19 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 	mouse_look_timer->setTimerType(Qt::PreciseTimer);
 	mouse_look_timer->setInterval(MOUSE_LOOK_TICK_MS);
 	connect(mouse_look_timer, &QTimer::timeout, this, &StreamSession::MouseLookTick);
+	pc_vehicle_mode = false;
+	pc_mouse_down = Qt::NoButton;
+	pc_turbo_phase = true;
+	pc_turbo_timer = new QTimer(this);
+	pc_turbo_timer->setTimerType(Qt::PreciseTimer);
+	pc_turbo_timer->setInterval(PC_TURBO_HALF_PERIOD_MS);
+	connect(pc_turbo_timer, &QTimer::timeout, this, [this]() {
+		pc_turbo_phase = !pc_turbo_phase;
+		PcRecompute();
+	});
+	pc_profile_enabled = connect_info.settings && connect_info.settings->GetPcProfile() == QStringLiteral("gta5");
+	if(pc_profile_enabled)
+		PcProfileSetupGta5();
 	touch_tracker=QMap<int, uint8_t>();
 	mouse_touch_id=-1;
 	dpad_touch_id =-1;
@@ -964,6 +979,33 @@ void StreamSession::HandleMouseMoveEvent(QMouseEvent *event, qreal width, qreal 
 
 void StreamSession::HandleKeyboardEvent(QKeyEvent *event)
 {
+	if(pc_profile_enabled)
+	{
+		if(event->isAutoRepeat())
+			return;
+		const int key = event->key();
+		const bool press = event->type() == QEvent::Type::KeyPress;
+		if(press)
+		{
+			if(pc_keys_down.contains(key))
+				return;
+			pc_keys_down.insert(key);
+			// ` (key under Esc) fixes the mode if it got out of sync with the game
+			if(key == Qt::Key_QuoteLeft)
+				PcSetVehicleMode(!pc_vehicle_mode);
+			else
+			{
+				const auto &map = pc_vehicle_mode ? pc_vehicle_keys : pc_foot_keys;
+				auto it = map.constFind(key);
+				if(it != map.constEnd() && it->toggle_mode)
+					PcSetVehicleMode(!pc_vehicle_mode);
+			}
+		}
+		else
+			pc_keys_down.remove(key);
+		PcRecompute();
+		return;
+	}
 	if(!keyboard_controller_enabled)
 		return;
 	if(key_map.contains(Qt::Key(event->key())) == false)
@@ -1027,6 +1069,11 @@ void StreamSession::SetMouseLookActive(bool active)
 	mouse_look_vel_x = mouse_look_vel_y = 0.0;
 	// release everything the mouse was holding (sticks, triggers, buttons)
 	chiaki_controller_state_set_idle(&mouse_state);
+	if(pc_profile_enabled && pc_mouse_down != Qt::NoButton)
+	{
+		pc_mouse_down = Qt::NoButton;
+		PcRecompute();
+	}
 	if(active)
 	{
 		mouse_look_clock.restart();
@@ -1093,6 +1140,15 @@ void StreamSession::HandleMouseLookButton(Qt::MouseButton button, bool pressed)
 {
 	if(!mouse_look_active)
 		return;
+	if(pc_profile_enabled)
+	{
+		if(pressed)
+			pc_mouse_down |= button;
+		else
+			pc_mouse_down &= ~button;
+		PcRecompute();
+		return;
+	}
 	switch(button)
 	{
 		case Qt::LeftButton:
@@ -1129,13 +1185,199 @@ void StreamSession::HandleMouseLookWheel(int angle_delta_y)
 {
 	if(!mouse_look_active || angle_delta_y == 0)
 		return;
-	const uint32_t button = angle_delta_y > 0 ? CHIAKI_CONTROLLER_BUTTON_DPAD_UP : CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN;
-	mouse_state.buttons |= button;
+	const bool up = angle_delta_y > 0;
+	uint32_t buttons;
+	if(!pc_profile_enabled)
+		buttons = up ? CHIAKI_CONTROLLER_BUTTON_DPAD_UP : CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN;
+	else if(pc_vehicle_mode)
+		// GTA vehicle: wheel up = next vehicle weapon, wheel down = next radio station
+		buttons = up ? CHIAKI_CONTROLLER_BUTTON_BOX : CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT;
+	else if(pc_mouse_down & Qt::RightButton)
+		// GTA aiming: wheel = scope / camera zoom
+		buttons = up ? CHIAKI_CONTROLLER_BUTTON_DPAD_UP : CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN;
+	else
+		// GTA on foot: wheel = next / previous weapon
+		buttons = up ? CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT : CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT;
+	PulseMouseButtons(buttons);
+}
+
+void StreamSession::PulseMouseButtons(uint32_t buttons)
+{
+	mouse_state.buttons |= buttons;
 	SendFeedbackState();
-	QTimer::singleShot(MOUSE_LOOK_WHEEL_PULSE_MS, this, [this, button]() {
-		mouse_state.buttons &= ~button;
+	QTimer::singleShot(MOUSE_LOOK_WHEEL_PULSE_MS, this, [this, buttons]() {
+		mouse_state.buttons &= ~buttons;
 		SendFeedbackState();
 	});
+}
+
+void StreamSession::PcSetVehicleMode(bool vehicle)
+{
+	if(pc_vehicle_mode == vehicle)
+		return;
+	pc_vehicle_mode = vehicle;
+	CHIAKI_LOGI(GetChiakiLog(), "PC controls: %s mode", vehicle ? "vehicle" : "on-foot");
+	emit PcProfileModeChanged(vehicle);
+}
+
+void StreamSession::PcReleaseAll()
+{
+	if(!pc_profile_enabled)
+		return;
+	pc_keys_down.clear();
+	pc_mouse_down = Qt::NoButton;
+	PcRecompute();
+}
+
+void StreamSession::PcRecompute()
+{
+	if(!pc_profile_enabled)
+		return;
+	ChiakiControllerState st;
+	chiaki_controller_state_set_idle(&st);
+	// keep mouse-touchpad touches that live in keyboard_state
+	for(size_t i = 0; i < CHIAKI_CONTROLLER_TOUCHES_MAX; i++)
+		st.touches[i] = keyboard_state.touches[i];
+	st.touch_id_next = keyboard_state.touch_id_next;
+
+	bool up = false, down = false, left = false, right = false, turbo_needed = false;
+	auto apply = [&](const PcBinding &b) {
+		bool press_buttons = true;
+		if(b.turbo)
+		{
+			turbo_needed = true;
+			press_buttons = pc_turbo_phase;
+		}
+		if(press_buttons)
+			st.buttons |= b.buttons;
+		if(b.l2)
+			st.l2_state = 0xff;
+		if(b.r2)
+			st.r2_state = 0xff;
+		if(b.lx < 0) left = true;
+		if(b.lx > 0) right = true;
+		if(b.ly < 0) up = true;
+		if(b.ly > 0) down = true;
+	};
+	const auto &keys = pc_vehicle_mode ? pc_vehicle_keys : pc_foot_keys;
+	for(int key : pc_keys_down)
+	{
+		auto it = keys.constFind(key);
+		if(it != keys.constEnd())
+			apply(*it);
+	}
+	const auto &mouse = pc_vehicle_mode ? pc_vehicle_mouse : pc_foot_mouse;
+	for(auto it = mouse.constBegin(); it != mouse.constEnd(); ++it)
+		if(pc_mouse_down & Qt::MouseButton(it.key()))
+			apply(*it);
+
+	// opposite directions held together cancel out (like on PC)
+	st.left_x = (int16_t)(((right ? 1 : 0) - (left ? 1 : 0)) * 0x7fff);
+	st.left_y = (int16_t)(((down ? 1 : 0) - (up ? 1 : 0)) * 0x7fff);
+	if(st.left_x && st.left_y)
+	{
+		// diagonal: keep full speed but stay inside the stick circle
+		st.left_x = (int16_t)(st.left_x * 0.7071);
+		st.left_y = (int16_t)(st.left_y * 0.7071);
+	}
+
+	if(turbo_needed && !pc_turbo_timer->isActive())
+	{
+		pc_turbo_phase = true;
+		pc_turbo_timer->start();
+	}
+	else if(!turbo_needed && pc_turbo_timer->isActive())
+	{
+		pc_turbo_timer->stop();
+		pc_turbo_phase = true;
+	}
+
+	keyboard_state = st;
+	SendFeedbackState();
+}
+
+void StreamSession::PcProfileSetupGta5()
+{
+	// GTA 5 PC default keys, translated to the GTA 5 PlayStation buttons
+	auto btn = [](uint32_t b) { PcBinding x; x.buttons = b; return x; };
+	auto stick = [](int8_t lx, int8_t ly) { PcBinding x; x.lx = lx; x.ly = ly; return x; };
+	PcBinding l2; l2.l2 = true;
+	PcBinding r2; r2.r2 = true;
+	PcBinding enter_exit = btn(CHIAKI_CONTROLLER_BUTTON_PYRAMID); enter_exit.toggle_mode = true;
+
+	// keys that do the same thing on foot and in a vehicle
+	QHash<int, PcBinding> common;
+	common[Qt::Key_V] = btn(CHIAKI_CONTROLLER_BUTTON_SHARE);       // cycle camera
+	common[Qt::Key_M] = btn(CHIAKI_CONTROLLER_BUTTON_SHARE);       // interaction menu (hold)
+	common[Qt::Key_P] = btn(CHIAKI_CONTROLLER_BUTTON_OPTIONS);     // pause / map
+	common[Qt::Key_Escape] = btn(CHIAKI_CONTROLLER_BUTTON_OPTIONS);
+	common[Qt::Key_T] = btn(CHIAKI_CONTROLLER_BUTTON_TOUCHPAD);
+	common[Qt::Key_Home] = btn(CHIAKI_CONTROLLER_BUTTON_PS);
+	common[Qt::Key_Z] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN);   // radar zoom
+	common[Qt::Key_Alt] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN); // character wheel (hold)
+	common[Qt::Key_CapsLock] = btn(CHIAKI_CONTROLLER_BUTTON_L3 | CHIAKI_CONTROLLER_BUTTON_R3); // special ability
+	common[Qt::Key_F] = enter_exit;
+	common[Qt::Key_C] = btn(CHIAKI_CONTROLLER_BUTTON_R3);          // look behind
+	// phone and menus
+	common[Qt::Key_Up] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_UP);
+	common[Qt::Key_Down] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN);
+	common[Qt::Key_Left] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT);
+	common[Qt::Key_Right] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT);
+	common[Qt::Key_Return] = btn(CHIAKI_CONTROLLER_BUTTON_CROSS);
+	common[Qt::Key_Enter] = btn(CHIAKI_CONTROLLER_BUTTON_CROSS);
+	common[Qt::Key_Backspace] = btn(CHIAKI_CONTROLLER_BUTTON_MOON);
+
+	// on foot
+	pc_foot_keys = common;
+	pc_foot_keys[Qt::Key_W] = stick(0, -1);
+	pc_foot_keys[Qt::Key_S] = stick(0, 1);
+	pc_foot_keys[Qt::Key_A] = stick(-1, 0);
+	pc_foot_keys[Qt::Key_D] = stick(1, 0);
+	pc_foot_keys[Qt::Key_Space] = btn(CHIAKI_CONTROLLER_BUTTON_BOX);      // jump
+	{
+		PcBinding sprint = btn(CHIAKI_CONTROLLER_BUTTON_CROSS);          // sprint (tapped)
+		sprint.turbo = true;
+		pc_foot_keys[Qt::Key_Shift] = sprint;
+	}
+	pc_foot_keys[Qt::Key_Control] = btn(CHIAKI_CONTROLLER_BUTTON_L3);     // stealth
+	pc_foot_keys[Qt::Key_Q] = btn(CHIAKI_CONTROLLER_BUTTON_R1);           // cover
+	pc_foot_keys[Qt::Key_R] = btn(CHIAKI_CONTROLLER_BUTTON_MOON);         // reload / light melee
+	pc_foot_keys[Qt::Key_E] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT);   // context action
+	{
+		PcBinding grenade = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT);      // grenade = aim + D-pad left
+		grenade.l2 = true;
+		pc_foot_keys[Qt::Key_G] = grenade;
+	}
+	pc_foot_keys[Qt::Key_Tab] = btn(CHIAKI_CONTROLLER_BUTTON_L1);         // weapon wheel (hold)
+	pc_foot_mouse[int(Qt::LeftButton)] = r2;                              // fire
+	pc_foot_mouse[int(Qt::RightButton)] = l2;                             // aim
+	pc_foot_mouse[int(Qt::MiddleButton)] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_UP); // phone
+	pc_foot_mouse[int(Qt::BackButton)] = btn(CHIAKI_CONTROLLER_BUTTON_L1);
+	pc_foot_mouse[int(Qt::ForwardButton)] = btn(CHIAKI_CONTROLLER_BUTTON_R1);
+
+	// vehicle
+	pc_vehicle_keys = common;
+	{
+		PcBinding accel; accel.r2 = true;
+		PcBinding brake; brake.l2 = true;
+		pc_vehicle_keys[Qt::Key_W] = accel;
+		pc_vehicle_keys[Qt::Key_S] = brake;
+	}
+	pc_vehicle_keys[Qt::Key_A] = stick(-1, 0);
+	pc_vehicle_keys[Qt::Key_D] = stick(1, 0);
+	pc_vehicle_keys[Qt::Key_Shift] = stick(0, -1);                        // lean forward
+	pc_vehicle_keys[Qt::Key_Control] = stick(0, 1);                       // lean back
+	pc_vehicle_keys[Qt::Key_Space] = btn(CHIAKI_CONTROLLER_BUTTON_R1);    // handbrake
+	pc_vehicle_keys[Qt::Key_E] = btn(CHIAKI_CONTROLLER_BUTTON_L3);        // horn
+	pc_vehicle_keys[Qt::Key_H] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_RIGHT);// headlights
+	pc_vehicle_keys[Qt::Key_R] = btn(CHIAKI_CONTROLLER_BUTTON_MOON);      // cinematic camera
+	pc_vehicle_keys[Qt::Key_Q] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT); // radio wheel (hold)
+	pc_vehicle_keys[Qt::Key_Period] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_LEFT); // next radio
+	pc_vehicle_keys[Qt::Key_X] = btn(CHIAKI_CONTROLLER_BUTTON_CROSS);     // duck
+	pc_vehicle_keys[Qt::Key_Tab] = btn(CHIAKI_CONTROLLER_BUTTON_BOX);     // next vehicle weapon
+	pc_vehicle_mouse[int(Qt::LeftButton)] = btn(CHIAKI_CONTROLLER_BUTTON_L1 | CHIAKI_CONTROLLER_BUTTON_R1); // drive-by fire
+	pc_vehicle_mouse[int(Qt::RightButton)] = btn(CHIAKI_CONTROLLER_BUTTON_L1);   // drive-by aim
+	pc_vehicle_mouse[int(Qt::MiddleButton)] = btn(CHIAKI_CONTROLLER_BUTTON_DPAD_UP); // phone
 }
 
 double StreamSession::AdjustMouseLookSensitivity(double factor)
