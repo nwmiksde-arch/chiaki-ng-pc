@@ -2,6 +2,7 @@
 
 #include <settings.h>
 #include <SDL.h>
+#include <algorithm>
 #include <QFile>
 #include <QFileInfo>
 #include <QUrl>
@@ -994,6 +995,35 @@ bool Settings::GetMouseTouchEnabled() const
 void Settings::SetMouseTouchEnabled(bool enabled)
 {
 	settings.setValue("settings/mouse_touch_enabled", enabled);
+}
+
+bool Settings::GetMouseLookEnabled() const
+{
+	return settings.value("settings/mouse_look_enabled", true).toBool();
+}
+void Settings::SetMouseLookEnabled(bool enabled)
+{
+	settings.setValue("settings/mouse_look_enabled", enabled);
+}
+
+double Settings::GetMouseLookSensitivity() const
+{
+	return std::clamp(settings.value("settings/mouse_look_sensitivity", 1.0).toDouble(), 0.05, 20.0);
+}
+void Settings::SetMouseLookSensitivity(double sensitivity)
+{
+	settings.setValue("settings/mouse_look_sensitivity", std::clamp(sensitivity, 0.05, 20.0));
+}
+
+double Settings::GetMouseLookDeadzone() const
+{
+	// Most PS5 games ignore small stick deflections; start any mouse movement above that
+	return std::clamp(settings.value("settings/mouse_look_deadzone", 0.15).toDouble(), 0.0, 0.9);
+}
+
+bool Settings::GetMouseLookInvertY() const
+{
+	return settings.value("settings/mouse_look_invert_y", false).toBool();
 }
 
 

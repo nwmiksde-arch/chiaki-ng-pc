@@ -265,6 +265,9 @@ private:
     void refreshPendingFrameAge();
     void snapshotPendingFrame();
     bool handleShortcut(QKeyEvent *event);
+    bool handleMouseLookEvent(QEvent *event);
+    void updateMouseLook();
+    void recenterMouseLookCursor();
     bool event(QEvent *event) override;
     QObject *focusObject() const override;
     void updateQueueDepthAverage(int depth);
@@ -314,6 +317,9 @@ private:
     bool keep_video = false;
     RenderBackend render_backend = RenderBackend::Vulkan;
     int grab_input = 0;
+    // Mouse-look: user toggle (F8) and whether the cursor is currently captured
+    bool mouse_look_enabled = true;
+    bool mouse_look_active = false;
     int dropped_frames = 0;
     bool is_window_adjustable = false;
     bool is_stream_window_adjustable = false;

@@ -443,6 +443,14 @@ class Settings : public QObject
 		bool GetMouseTouchEnabled() const;
 		void SetMouseTouchEnabled(bool enabled);
 
+		// Mouse-look: mouse movement drives the right stick (PC-style camera)
+		bool GetMouseLookEnabled() const;
+		void SetMouseLookEnabled(bool enabled);
+		double GetMouseLookSensitivity() const;
+		void SetMouseLookSensitivity(double sensitivity);
+		double GetMouseLookDeadzone() const;
+		bool GetMouseLookInvertY() const;
+
 		bool GetDpadTouchEnabled() const;
 		void SetDpadTouchEnabled(bool enabled);
 

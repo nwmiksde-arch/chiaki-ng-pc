@@ -21,6 +21,8 @@ extern "C" {
 }
 
 #include <QByteArray>
+#include <QCursor>
+#include <QWheelEvent>
 #include <QPointer>
 #include <QColor>
 #include <QDebug>
@@ -2760,6 +2762,7 @@ void QmlMainWindow::grabInput()
     grab_input++;
     if (session)
         session->BlockInput(grab_input);
+    updateMouseLook();
 }
 
 void QmlMainWindow::releaseInput()
@@ -2771,6 +2774,7 @@ void QmlMainWindow::releaseInput()
         setCursor(Qt::BlankCursor);
     if (session)
         session->BlockInput(grab_input);
+    updateMouseLook();
 }
 
 void QmlMainWindow::requestOverlayUpdate()
@@ -5157,6 +5161,9 @@ renderer_backend_ready:
     connect(qml_engine, &QQmlEngine::quit, this, &QWindow::close);
 
     backend = new QmlBackend(settings, this);
+    // Mouse-look follows window focus and video visibility
+    connect(this, &QWindow::activeChanged, this, [this]() { updateMouseLook(); });
+    connect(this, &QmlMainWindow::hasVideoChanged, this, [this]() { updateMouseLook(); });
     stats_overlay_widget = new StatsOverlayWidget(this, backend);
     connect(backend, &QmlBackend::sessionChanged, this, [this, exit_app_on_stream_exit](StreamSession *s) {
         const bool preserve_startup_warmup = s && startup_warmup_preserve_next_session_change;
@@ -5165,6 +5172,13 @@ renderer_backend_ready:
         stream_session_active.storeRelease(s ? 1 : 0);
         startup_video_visible_generation.fetchAndAddRelaxed(1);
         grab_input = 0;
+        // The previous session (if any) owned the mouse-look state; start fresh
+        if (mouse_look_active) {
+            mouse_look_active = false;
+            setMouseGrabEnabled(false);
+            setCursor(Qt::ArrowCursor);
+        }
+        mouse_look_enabled = this->settings->GetMouseLookEnabled();
         if (session)
             session->BlockInput(0);
         // Only drain at session end (teardown): prevents frame_mix use-after-free.
@@ -7657,6 +7671,26 @@ bool QmlMainWindow::handleShortcut(QKeyEvent *event)
             else
                 normalTime();
             return true;
+        case Qt::Key_F8:
+            // toggle mouse-look (mouse = camera) on/off
+            if (!session)
+                return false;
+            mouse_look_enabled = !mouse_look_enabled;
+            settings->SetMouseLookEnabled(mouse_look_enabled);
+            updateMouseLook();
+            qCInfo(chiakiGui) << "Mouse-look" << (mouse_look_enabled ? "enabled" : "disabled");
+            return true;
+        case Qt::Key_F9:
+        case Qt::Key_F10:
+            // lower / raise mouse-look sensitivity
+            if (!session)
+                return false;
+            {
+                const double sens = session->AdjustMouseLookSensitivity(event->key() == Qt::Key_F10 ? 1.2 : 1.0 / 1.2);
+                settings->SetMouseLookSensitivity(sens);
+                qCInfo(chiakiGui) << "Mouse-look sensitivity" << sens;
+            }
+            return true;
         default:
             break;
         }
@@ -7701,8 +7735,83 @@ bool QmlMainWindow::nvidiaCard() const
     return nvidia_card;
 }
 
+void QmlMainWindow::recenterMouseLookCursor()
+{
+    QCursor::setPos(mapToGlobal(QPoint(width() / 2, height() / 2)));
+}
+
+void QmlMainWindow::updateMouseLook()
+{
+    const bool want = session && has_video && !grab_input && mouse_look_enabled && isActive();
+    if (want == mouse_look_active)
+        return;
+    mouse_look_active = want;
+    if (session)
+        session->SetMouseLookActive(want);
+    // keep the (hidden) cursor inside the window while it acts as a camera stick
+    setMouseGrabEnabled(want);
+    if (want) {
+        setCursor(Qt::BlankCursor);
+        recenterMouseLookCursor();
+    } else {
+        if (!grab_input && has_video && settings->GetHideCursor())
+            setCursor(Qt::BlankCursor);
+        else
+            setCursor(Qt::ArrowCursor);
+    }
+}
+
+bool QmlMainWindow::handleMouseLookEvent(QEvent *event)
+{
+    if (!session || grab_input)
+        return false;
+    updateMouseLook();
+    if (!mouse_look_active)
+        return false;
+    switch (event->type()) {
+    case QEvent::MouseMove: {
+        auto *e = static_cast<QMouseEvent*>(event);
+        const QPointF center(width() / 2, height() / 2);
+        const QPointF delta = e->position() - center;
+        if (qAbs(delta.x()) >= 0.5 || qAbs(delta.y()) >= 0.5) {
+            session->HandleMouseLookMove(delta.x(), delta.y());
+            recenterMouseLookCursor();
+        }
+        return true;
+    }
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick:
+        session->HandleMouseLookButton(static_cast<QMouseEvent*>(event)->button(), true);
+        return true;
+    case QEvent::MouseButtonRelease:
+        session->HandleMouseLookButton(static_cast<QMouseEvent*>(event)->button(), false);
+        return true;
+    case QEvent::Wheel:
+        session->HandleMouseLookWheel(static_cast<QWheelEvent*>(event)->angleDelta().y());
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool QmlMainWindow::event(QEvent *event)
 {
+    switch (event->type()) {
+    case QEvent::MouseMove:
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonRelease:
+    case QEvent::MouseButtonDblClick:
+        if (static_cast<QMouseEvent*>(event)->source() == Qt::MouseEventNotSynthesized && handleMouseLookEvent(event))
+            return true;
+        break;
+    case QEvent::Wheel:
+        if (handleMouseLookEvent(event))
+            return true;
+        break;
+    default:
+        break;
+    }
+
     switch (event->type()) {
     case QEvent::MouseMove:
     case QEvent::MouseButtonPress:

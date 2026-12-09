@@ -221,6 +221,16 @@ class StreamSession : public QObject
 		float PS_TOUCHPAD_MAX_X, PS_TOUCHPAD_MAX_Y;
 		ChiakiControllerState keyboard_state;
 		ChiakiControllerState touch_state;
+		// Mouse-look (mouse movement -> right stick, mouse buttons -> triggers)
+		ChiakiControllerState mouse_state;
+		QTimer *mouse_look_timer;
+		QElapsedTimer mouse_look_clock;
+		double mouse_look_acc_x, mouse_look_acc_y;
+		double mouse_look_vel_x, mouse_look_vel_y;
+		bool mouse_look_active;
+		double mouse_look_sensitivity;
+		double mouse_look_deadzone;
+		bool mouse_look_invert_y;
 		QMap<int, uint8_t> touch_tracker;
 		int8_t mouse_touch_id;
 		ChiakiControllerState dpad_touch_state;
@@ -371,6 +381,14 @@ class StreamSession : public QObject
 		void HandleMouseReleaseEvent(QMouseEvent *event);
 		void HandleMousePressEvent(QMouseEvent *event);
 		void HandleMouseMoveEvent(QMouseEvent *event, qreal width, qreal height);
+
+		void SetMouseLookActive(bool active);
+		bool GetMouseLookActive() const { return mouse_look_active; }
+		void HandleMouseLookMove(double dx, double dy);
+		void HandleMouseLookButton(Qt::MouseButton button, bool pressed);
+		void HandleMouseLookWheel(int angle_delta_y);
+		double AdjustMouseLookSensitivity(double factor);
+		double GetMouseLookSensitivity() const { return mouse_look_sensitivity; }
 #if CHIAKI_GUI_ENABLE_SPEEX
 		bool ProcessMicFrame(int16_t *echo_buf);
 #endif
@@ -404,6 +422,7 @@ class StreamSession : public QObject
 		void UpdateGamepads();
 		void DpadSendFeedbackState();
 		void SendFeedbackState();
+		void MouseLookTick();
 };
 
 Q_DECLARE_METATYPE(ChiakiQuitReason)

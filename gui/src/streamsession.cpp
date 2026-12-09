@@ -26,6 +26,12 @@
 #define STEAMDECK_HAPTIC_CONNECT_DELAY_MS 1100
 #define NEW_DPAD_TOUCH_INTERVAL_MS 500
 #define DPAD_TOUCH_UPDATE_INTERVAL_MS 10
+// Mouse-look: how often mouse movement is turned into a right stick position
+#define MOUSE_LOOK_TICK_MS 8
+// Mouse speed (pixels per second) that gives full stick deflection at sensitivity 1.0
+#define MOUSE_LOOK_FULL_SPEED_PX_S 2000.0
+// How long a mouse wheel step holds its button down
+#define MOUSE_LOOK_WHEEL_PULSE_MS 80
 #define STEAMDECK_HAPTIC_PACKETS_PER_ANALYSIS 4 // send packets every interval * packets per analysis
 #define RUMBLE_HAPTICS_PACKETS_PER_RUMBLE 3
 #define STEAMDECK_HAPTIC_SAMPLING_RATE 3000
@@ -514,6 +520,17 @@ StreamSession::StreamSession(const StreamSessionConnectInfo &connect_info, QObje
 
 	chiaki_controller_state_set_idle(&keyboard_state);
 	chiaki_controller_state_set_idle(&touch_state);
+	chiaki_controller_state_set_idle(&mouse_state);
+	mouse_look_acc_x = mouse_look_acc_y = 0.0;
+	mouse_look_vel_x = mouse_look_vel_y = 0.0;
+	mouse_look_active = false;
+	mouse_look_sensitivity = connect_info.settings ? connect_info.settings->GetMouseLookSensitivity() : 1.0;
+	mouse_look_deadzone = connect_info.settings ? connect_info.settings->GetMouseLookDeadzone() : 0.15;
+	mouse_look_invert_y = connect_info.settings ? connect_info.settings->GetMouseLookInvertY() : false;
+	mouse_look_timer = new QTimer(this);
+	mouse_look_timer->setTimerType(Qt::PreciseTimer);
+	mouse_look_timer->setInterval(MOUSE_LOOK_TICK_MS);
+	connect(mouse_look_timer, &QTimer::timeout, this, &StreamSession::MouseLookTick);
 	touch_tracker=QMap<int, uint8_t>();
 	mouse_touch_id=-1;
 	dpad_touch_id =-1;
@@ -1001,6 +1018,132 @@ void StreamSession::HandleKeyboardEvent(QKeyEvent *event)
 	SendFeedbackState();
 }
 
+void StreamSession::SetMouseLookActive(bool active)
+{
+	if(mouse_look_active == active)
+		return;
+	mouse_look_active = active;
+	mouse_look_acc_x = mouse_look_acc_y = 0.0;
+	mouse_look_vel_x = mouse_look_vel_y = 0.0;
+	// release everything the mouse was holding (sticks, triggers, buttons)
+	chiaki_controller_state_set_idle(&mouse_state);
+	if(active)
+	{
+		mouse_look_clock.restart();
+		mouse_look_timer->start();
+	}
+	else
+		mouse_look_timer->stop();
+	SendFeedbackState();
+}
+
+void StreamSession::HandleMouseLookMove(double dx, double dy)
+{
+	if(!mouse_look_active)
+		return;
+	mouse_look_acc_x += dx;
+	mouse_look_acc_y += dy;
+}
+
+void StreamSession::MouseLookTick()
+{
+	if(!mouse_look_active)
+		return;
+	double dt = mouse_look_clock.nsecsElapsed() / 1e9;
+	mouse_look_clock.restart();
+	if(dt < 0.001)
+		dt = 0.001;
+	else if(dt > 0.1)
+		dt = 0.1;
+
+	// mouse speed in px/s, lightly smoothed so uneven mouse reports don't make the camera jitter
+	const double raw_x = mouse_look_acc_x / dt;
+	const double raw_y = mouse_look_acc_y / dt;
+	mouse_look_acc_x = mouse_look_acc_y = 0.0;
+	mouse_look_vel_x = 0.5 * mouse_look_vel_x + 0.5 * raw_x;
+	mouse_look_vel_y = 0.5 * mouse_look_vel_y + 0.5 * raw_y;
+
+	double sx = mouse_look_vel_x * mouse_look_sensitivity / MOUSE_LOOK_FULL_SPEED_PX_S;
+	double sy = mouse_look_vel_y * mouse_look_sensitivity / MOUSE_LOOK_FULL_SPEED_PX_S;
+	if(mouse_look_invert_y)
+		sy = -sy;
+
+	int16_t out_x = 0, out_y = 0;
+	const double mag = std::sqrt(sx * sx + sy * sy);
+	if(mag > 0.003)
+	{
+		// radial anti-deadzone: any movement jumps past the game's stick deadzone,
+		// keeping the direction of the mouse movement
+		const double out_mag = mouse_look_deadzone + (1.0 - mouse_look_deadzone) * std::min(mag, 1.0);
+		const double scale = out_mag / mag;
+		out_x = (int16_t)std::clamp(sx * scale * 32767.0, -32767.0, 32767.0);
+		out_y = (int16_t)std::clamp(sy * scale * 32767.0, -32767.0, 32767.0);
+	}
+	else
+		mouse_look_vel_x = mouse_look_vel_y = 0.0;
+
+	if(out_x == mouse_state.right_x && out_y == mouse_state.right_y)
+		return;
+	mouse_state.right_x = out_x;
+	mouse_state.right_y = out_y;
+	SendFeedbackState();
+}
+
+void StreamSession::HandleMouseLookButton(Qt::MouseButton button, bool pressed)
+{
+	if(!mouse_look_active)
+		return;
+	switch(button)
+	{
+		case Qt::LeftButton:
+			mouse_state.r2_state = pressed ? 0xff : 0;
+			break;
+		case Qt::RightButton:
+			mouse_state.l2_state = pressed ? 0xff : 0;
+			break;
+		case Qt::MiddleButton:
+			if(pressed)
+				mouse_state.buttons |= CHIAKI_CONTROLLER_BUTTON_R3;
+			else
+				mouse_state.buttons &= ~CHIAKI_CONTROLLER_BUTTON_R3;
+			break;
+		case Qt::BackButton:
+			if(pressed)
+				mouse_state.buttons |= CHIAKI_CONTROLLER_BUTTON_L1;
+			else
+				mouse_state.buttons &= ~CHIAKI_CONTROLLER_BUTTON_L1;
+			break;
+		case Qt::ForwardButton:
+			if(pressed)
+				mouse_state.buttons |= CHIAKI_CONTROLLER_BUTTON_R1;
+			else
+				mouse_state.buttons &= ~CHIAKI_CONTROLLER_BUTTON_R1;
+			break;
+		default:
+			return;
+	}
+	SendFeedbackState();
+}
+
+void StreamSession::HandleMouseLookWheel(int angle_delta_y)
+{
+	if(!mouse_look_active || angle_delta_y == 0)
+		return;
+	const uint32_t button = angle_delta_y > 0 ? CHIAKI_CONTROLLER_BUTTON_DPAD_UP : CHIAKI_CONTROLLER_BUTTON_DPAD_DOWN;
+	mouse_state.buttons |= button;
+	SendFeedbackState();
+	QTimer::singleShot(MOUSE_LOOK_WHEEL_PULSE_MS, this, [this, button]() {
+		mouse_state.buttons &= ~button;
+		SendFeedbackState();
+	});
+}
+
+double StreamSession::AdjustMouseLookSensitivity(double factor)
+{
+	mouse_look_sensitivity = std::clamp(mouse_look_sensitivity * factor, 0.05, 20.0);
+	return mouse_look_sensitivity;
+}
+
 void StreamSession::HandleTouchEvent(QTouchEvent *event, qreal width, qreal height)
 {
 	//unset touchpad (we will set it if user touches edge of screen)
@@ -1285,6 +1428,7 @@ void StreamSession::DpadSendFeedbackState()
 #endif
 	chiaki_controller_state_or(&state, &state, &keyboard_state);
 	chiaki_controller_state_or(&state, &state, &touch_state);
+	chiaki_controller_state_or(&state, &state, &mouse_state);
 
 	if(input_block)
 	{
@@ -1341,6 +1485,7 @@ void StreamSession::SendFeedbackState()
 #endif
 	chiaki_controller_state_or(&state, &state, &keyboard_state);
 	chiaki_controller_state_or(&state, &state, &touch_state);
+	chiaki_controller_state_or(&state, &state, &mouse_state);
 
 	if(input_block)
 	{
